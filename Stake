@@ -1,0 +1,349 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <math.h>
+
+// ===== WiFi and Raspberry Pi =====
+
+const char* WIFI_SSID = "Berk’s iPhone (2)";
+const char* WIFI_PASS = "00000000";
+
+const char* PI_URL =
+  "http://172.20.10.6:8000/stake/telemetry";
+
+const char* API_KEY =
+  "k8X9m2Pq4vL7zR1tY6wN3bF5hJ8dX2sC7fG4vK9mQ2wZ5xL8pH1nJ3tB6rD9";
+
+const char* ZONE_ID = "z1";
+const char* STAKE_ID = "z1-s1";
+
+// ===== Custom Stake Hardware =====
+
+#define SDA_PIN 6
+#define SCL_PIN 5
+
+#define TMP1075_ADDR 0x48
+#define FDC1004_ADDR 0x50
+
+const unsigned long SAMPLE_INTERVAL = 5000;
+
+// FDC1004 offset (CAPDAC): the chip only measures about +/-15 pF around this offset, each step is 3.125 pF.
+// It is adjusted automatically below so a sensor with a larger resting capacitance does not clip at 16 pF.
+int capdac = 0;
+
+unsigned long lastSample = 0;
+uint32_t bootId;
+uint32_t seqCounter = 0;
+
+// ===== I2C Register Write =====
+
+bool writeRegister(uint8_t addr,
+                   uint8_t reg,
+                   uint16_t value) {
+
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(value >> 8);
+  Wire.write(value & 0xFF);
+
+  return Wire.endTransmission() == 0;
+}
+
+// ===== I2C Register Read =====
+
+bool readRegister(uint8_t addr,
+                  uint8_t reg,
+                  uint16_t &value) {
+
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+
+  if (Wire.endTransmission(false) != 0)
+    return false;
+
+  if (Wire.requestFrom(addr, (uint8_t)2) != 2)
+    return false;
+
+  uint8_t msb = Wire.read();
+  uint8_t lsb = Wire.read();
+
+  value = ((uint16_t)msb << 8) | lsb;
+
+  return true;
+}
+
+// ===== TMP1075 Temperature =====
+
+float readTemperature() {
+
+  uint16_t value;
+
+  if (!readRegister(TMP1075_ADDR, 0x00, value)) {
+    Serial.println("[TMP1075] Read error");
+    return NAN;
+  }
+
+  int16_t raw = (int16_t)value;
+
+  return (raw >> 4) * 0.0625f;
+}
+
+// ===== FDC1004 Capacitance =====
+
+float readCapacitance() {
+
+  // CIN1, single-ended, CAPDAC = 0
+
+  if (!writeRegister(FDC1004_ADDR, 0x08, 0x1000 | ((uint16_t)capdac << 5))) {
+    Serial.println("[FDC1004] Configuration error");
+    return NAN;
+  }
+
+  // Trigger measurement 1 at 100 samples/s
+
+  if (!writeRegister(FDC1004_ADDR, 0x0C, 0x0480)) {
+    Serial.println("[FDC1004] Trigger error");
+    return NAN;
+  }
+
+  uint16_t status;
+  bool ready = false;
+
+  for (int i = 0; i < 20; i++) {
+
+    delay(5);
+
+    if (readRegister(FDC1004_ADDR, 0x0C, status)) {
+
+      if (status & 0x0008) {
+        ready = true;
+        break;
+      }
+    }
+  }
+
+  if (!ready) {
+    Serial.println("[FDC1004] Measurement timeout");
+    return NAN;
+  }
+
+  uint16_t msb;
+  uint16_t lsb;
+
+  if (!readRegister(FDC1004_ADDR, 0x00, msb))
+    return NAN;
+
+  if (!readRegister(FDC1004_ADDR, 0x01, lsb))
+    return NAN;
+
+  int32_t raw =
+    ((uint32_t)msb << 8) | (lsb >> 8);
+
+  // Sign extension
+
+  if (raw & 0x800000)
+    raw -= 0x1000000;
+
+  float measured = raw / 524288.0f;              // pF relative to the offset
+  float total = measured + capdac * 3.125f;      // absolute pF
+
+  // Auto-range: near the top or bottom of the +/-15 pF window, move the offset and measure again next time.
+  if (measured > 12.0f && capdac < 31) {
+    capdac = min(31, capdac + (int)(measured / 3.125f));
+    Serial.printf("[FDC1004] raising offset, CAPDAC=%d\n", capdac);
+  } else if (measured < -12.0f && capdac > 0) {
+    capdac = max(0, capdac - (int)(-measured / 3.125f));
+    Serial.printf("[FDC1004] lowering offset, CAPDAC=%d\n", capdac);
+  }
+  return total;
+}
+
+// ===== WiFi Connection =====
+
+void connectWiFi() {
+
+  Serial.println("[WiFi] Connecting...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  unsigned long start = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - start < 15000) {
+
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("[WiFi] Connected!");
+
+    Serial.print("ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+
+    Serial.print("Signal strength: ");
+    Serial.print(WiFi.RSSI());
+    Serial.println(" dBm");
+
+  } else {
+
+    Serial.println("[WiFi] Connection failed");
+  }
+}
+
+// ===== Send Data to Raspberry Pi =====
+
+void sendData(float temperature, float capacitance) {
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    Serial.println("[WiFi] Disconnected");
+    return;
+  }
+
+  HTTPClient http;
+
+  http.setTimeout(5000);
+
+  if (!http.begin(PI_URL)) {
+    Serial.println("[HTTP] Initialization failed");
+    return;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-API-Key", API_KEY);
+
+  String json = "{";
+
+  json += "\"schema\":1,";
+  json += "\"zone_id\":\"" + String(ZONE_ID) + "\",";
+  json += "\"stake_id\":\"" + String(STAKE_ID) + "\",";
+  json += "\"boot\":" + String(bootId) + ",";
+  json += "\"seq\":" + String(++seqCounter) + ",";
+  json += "\"ts\":null,";
+  json += "\"uptime_s\":" + String(millis() / 1000) + ",";
+
+  json += "\"soil_temp_c\":";
+  json += String(temperature, 2);
+  json += ",";
+
+  json += "\"capacitance_pf\":";
+  json += String(capacitance, 4);
+  json += ",";
+
+  json += "\"soil_moisture_raw\":";
+  json += String((int)roundf(capacitance * 1000.0f));
+  json += ",";
+
+  json += "\"soil_moisture_pct\":null,";
+  json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
+  json += "\"fw\":\"0.3.0\"";
+
+  json += "}";
+
+  Serial.println("[HTTP] Sending data:");
+  Serial.println(json);
+
+  int httpCode = http.POST(json);
+
+  Serial.print("[HTTP] Response: ");
+  Serial.println(httpCode);
+
+  if (httpCode >= 200 && httpCode < 300) {
+
+    Serial.println("Data successfully sent to Pi!");
+
+  } else {
+
+    Serial.println("Data transmission failed");
+    Serial.println(http.getString());
+  }
+
+  http.end();
+}
+
+// ===== Setup =====
+
+void setup() {
+
+  Serial.begin(115200);
+  delay(2000);
+
+  Serial.println();
+  Serial.println("Garden Sense AI");
+  Serial.println("Custom ESP32-C3 Sensor Stake");
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000);
+
+  // Check temperature sensor
+
+  Wire.beginTransmission(TMP1075_ADDR);
+
+  if (Wire.endTransmission() == 0)
+    Serial.println("[TMP1075] Detected");
+  else
+    Serial.println("[TMP1075] NOT detected");
+
+  // Check capacitance sensor
+
+  Wire.beginTransmission(FDC1004_ADDR);
+
+  if (Wire.endTransmission() == 0)
+    Serial.println("[FDC1004] Detected");
+  else
+    Serial.println("[FDC1004] NOT detected");
+
+  bootId = esp_random();
+
+  WiFi.setAutoReconnect(true);
+
+  connectWiFi();
+
+  lastSample = millis() - SAMPLE_INTERVAL;
+}
+
+// ===== Main Loop =====
+
+void loop() {
+
+  if (millis() - lastSample >= SAMPLE_INTERVAL) {
+
+    lastSample = millis();
+
+    float temperature = readTemperature();
+    float capacitance = readCapacitance();
+
+    Serial.println();
+    Serial.println("====== SENSOR DATA ======");
+
+    Serial.print("Temperature: ");
+    Serial.print(temperature, 2);
+    Serial.println(" C");
+
+    Serial.print("Capacitance: ");
+    Serial.print(capacitance, 4);
+    Serial.println(" pF");
+
+    if (WiFi.status() != WL_CONNECTED) {
+      connectWiFi();
+    }
+
+    if (!isnan(temperature) && !isnan(capacitance)) {
+
+      sendData(temperature, capacitance);
+
+    } else {
+
+      Serial.println("Invalid sensor reading");
+    }
+
+    Serial.println("=========================");
+  }
+
+  delay(50);
+}
