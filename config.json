@@ -1,0 +1,39 @@
+{
+  "api_key": "APIKEY",
+  "dashboard_url": "http://<backend-ip>:8080",
+  "receiver_port": 8000,
+  "zone_id": "z1",
+  "db_path": "/home/<user>/garden/spool.db",
+  "captures_dir": "/home/<user>/garden/captures",
+  "stake_offline_after_s": 120,
+  "telemetry_batch": 50,
+  "poll_interval_s": 5,
+  "http_timeout_s": 30,
+  "camera_interval_s": 1800,
+  "filters": {
+    "nir":      {"center_nm": 810, "exposure_us": 800, "gain_db": 0.0},
+    "red_edge": {"center_nm": 740, "exposure_us": 950, "gain_db": 0.0}
+  },
+  "filter_wheel": {
+    "mode": "tmc",
+    "port": "auto",
+    "baud": 115200,
+    "home_filter": "nir",
+    "other_degrees": 90,
+    "other_direction": "F",
+    "home_to_stop": "unknown",
+    "enabled": true
+  },
+  "leds": {
+    "nir":      {"pin": 5,  "active_high": true},
+    "white":    {"pin": 6,  "active_high": true},
+    "red_edge": {"pin": 13, "active_high": true}
+  },
+  "cameras": {
+    "rgb_port": 1,
+    "rgb_size": [2304, 1296],
+    "thermal_device": "auto",
+    "thermal_mode": "BGR3",
+    "nir_camera_defaults": true
+  }
+}
